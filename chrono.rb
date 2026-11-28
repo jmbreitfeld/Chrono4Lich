@@ -25,7 +25,7 @@ require 'time'
 require 'etc'
 
 # Chrono's version. The GitHub release build stamps the release's version here.
-CHRONO_VERSION = '1.11.1'
+CHRONO_VERSION = '1.11.6'
 require 'optparse'
 require_relative 'chrono_config'
 
@@ -1434,7 +1434,7 @@ begin
     puts parser
     exit 2
   end
-  require_lich_dir! unless %w[config set-lich-dir rebuild-tasks remove-tasks remove-data].include?(command)
+  require_lich_dir! unless %w[config set-lich-dir rebuild-tasks remove-tasks remove-data game-status].include?(command)
   waiting = LICH_DIR && !%w[config set-lich-dir remove-tasks remove-data].include?(command) ? migrate_from_lichsched! : []
   ok =
     case command
@@ -1464,6 +1464,11 @@ begin
       end
       true
     when 'status' then cmd_status || true
+    when 'game-status'
+      codes = (SavedLogins.entries rescue []).map { |e| e[:game_code] }.uniq
+      codes = ['GS3'] if codes.empty?
+      puts GameStatus.summary(GameStatus.check(codes, DATA_DIR))
+      true
     when 'login'  then cmd_login(names, opts[:realm], opts[:scripts], opts[:timeout] || 120, opts[:gap])
     when 'logout' then cmd_logout(names, opts[:timeout] || 90)
     when 'kill'

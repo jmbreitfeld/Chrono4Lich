@@ -226,3 +226,65 @@ module ChronoEAccess
     raise Error, 'The login service closed the connection unexpectedly. Try again in a minute.'
   end
 end
+
+# Is the game up? Checks, without any password or login:
+#   - the login service: a secure connection whose certificate is Simutronics' (as above);
+#   - each game server: that its address accepts a connection (closed again at once, before
+#     anything is sent). During a reboot or maintenance the game stops answering.
+# "Up" means probably up (a game can answer while it's still starting); "down" is reliable,
+# unless this computer's own internet is down, which is checked separately (internet: false).
+module GameStatus
+  # game code => [name, host, port]; the addresses Lich uses for each game
+  GAMES = {
+    'GS3' => ['GemStone Prime', 'storm.gs4.game.play.net', 10_024],
+    'GSX' => ['GemStone Platinum', 'storm.gs4.game.play.net', 10_124],
+    'GSF' => ['GemStone Shattered', 'storm.gs4.game.play.net', 10_324],
+    'GST' => ['GemStone Test', 'chimera.simutronics.com', 10_624],
+    'DR' => ['DragonRealms Prime', 'storm.dr.game.play.net', 11_024],
+    'DRX' => ['DragonRealms Platinum', 'storm.dr.game.play.net', 11_124],
+    'DRF' => ['DragonRealms Fallen', 'storm.dr.game.play.net', 11_324],
+    'DRT' => ['DragonRealms Test', 'hydra.simutronics.com', 11_624]
+  }.freeze
+  TIMEOUT = 8
+  INTERNET = ['github.com', 443].freeze # something that's up when the internet is
+
+  module_function
+
+  def host_for(code)
+    (dev = ChronoConfig.dev_env('CHRONO_STATUS_HOST')) ? [dev, GAMES[code][2]] : GAMES[code][1, 2]
+  end
+
+  def reachable?(host, port)
+    Socket.tcp(host, port, connect_timeout: TIMEOUT).close
+    true
+  rescue SocketError, SystemCallError, IO::TimeoutError
+    false
+  end
+
+  def login_up?(data_dir)
+    ChronoEAccess.connect(data_dir).close
+    true
+  rescue ChronoEAccess::Error, OpenSSL::SSL::SSLError, SystemCallError, IOError
+    false
+  end
+
+  # { login: true/false, games: { 'GS3' => true/false, ... }, internet: true/false/nil, at: Time }
+  # (internet is only checked when something is down)
+  def check(codes, data_dir)
+    codes = codes.select { |c| GAMES.key?(c) }.uniq
+    threads = codes.to_h { |c| [c, Thread.new { reachable?(*host_for(c)) }] }
+    login = login_up?(data_dir)
+    games = threads.transform_values(&:value)
+    internet = login && games.values.all? ? nil : reachable?(*INTERNET)
+    { login: login, games: games, internet: internet, at: Time.now }
+  end
+
+  # One line for people: "GemStone Prime: up · Login service: up"
+  def summary(result)
+    return 'No internet connection, so the game can\'t be checked.' if result[:internet] == false
+
+    parts = result[:games].map { |c, up| "#{GAMES[c][0]}: #{up ? 'up' : 'DOWN'}" }
+    parts << "Login service: #{result[:login] ? 'up' : 'DOWN'}"
+    parts.join(' · ')
+  end
+end

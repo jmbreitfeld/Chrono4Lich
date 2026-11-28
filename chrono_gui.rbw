@@ -347,6 +347,7 @@ class ChronoWindow
     safely { refresh_status }
     GLib::Timeout.add(200) { safely { pump_queue }; true }
     GLib::Timeout.add_seconds(3) { safely { refresh_status unless @busy_refreshing }; true }
+    start_game_status
     # "Match my computer": notice when the computer switches between light and dark
     GLib::Timeout.add_seconds(30) { safely { refresh_appearance if Appearance.theme == 'auto' }; true }
     @win.show_all
@@ -547,7 +548,90 @@ class ChronoWindow
     @status_label.xalign = 0
     status_row.pack_start(@status_label, expand: true, fill: true)
     status_row.pack_end(button('About Chrono') { about_dialog }, expand: false, fill: false)
+    # is the game up? (click it to check again now)
+    @game_status_label = Gtk::Label.new('')
+    @game_status_label.use_markup = true
+    game_box = Gtk::EventBox.new
+    game_box.add(@game_status_label)
+    game_box.signal_connect('button-press-event') { safely { check_game_status(force: true) }; true }
+    status_row.pack_end(game_box, expand: false, fill: false)
     root.pack_start(status_row, expand: false, fill: false)
+  end
+
+  # ---------- is the game up? ----------
+  # Every few minutes, in the background: the login service and each game this player has
+  # characters in (GameStatus, in chrono_eaccess.rb). Shown at the bottom right; changes are
+  # written to the log. A game that stops answering is checked again a minute later.
+  GAME_CHECK_EVERY = 300 # seconds
+  GAME_RECHECK = 60      # seconds, while something is down
+
+  def game_codes
+    codes = (SavedLogins.entries rescue []).map { |e| e[:game_code] }.uniq
+    codes = ['GS3'] if codes.empty?
+    codes.select { |c| GameStatus::GAMES.key?(c) }.sort_by { |c| [dr_code?(c) ? 1 : 0, GameStatus::GAMES.keys.index(c)] }
+  end
+
+  def start_game_status
+    @game_status_label.markup = '<span alpha="60%">Checking the game...</span>'
+    GLib::Timeout.add_seconds(3) { safely { check_game_status }; false }
+    GLib::Timeout.add_seconds(GAME_CHECK_EVERY) { safely { check_game_status }; true }
+    GLib::Timeout.add(1000) { safely { apply_game_status }; true }
+  end
+
+  def check_game_status(force: false)
+    return if @game_checking
+    return if !force && @game_checked_at && Time.now - @game_checked_at < 20
+
+    @game_checking = true
+    @game_status_label.markup = '<span alpha="60%">Checking the game...</span>' if force
+    codes = game_codes
+    Thread.new do
+      @game_result = begin
+        GameStatus.check(codes, DATA_DIR)
+      rescue StandardError => e
+        gui_log("game status check failed: #{e.class}: #{e.message}")
+        nil
+      end
+      @game_checking = false
+    end
+  end
+
+  def apply_game_status
+    r = @game_result or return
+    @game_result = nil
+    @game_checked_at = r[:at]
+    now = r[:games].merge('login' => r[:login])
+    if r[:internet] == false
+      @game_status_label.markup = '<span foreground="#c77c00">● No internet</span>'
+      @game_status_label.tooltip_text = "This computer couldn't reach the internet at #{r[:at].strftime('%-I:%M %p')}, " \
+                                        'so the game couldn\'t be checked. Click to check again.'
+      GLib::Timeout.add_seconds(GAME_RECHECK) { safely { check_game_status }; false }
+      return
+    end
+    # note changes in the log (not the first check, unless something's down)
+    (@game_last ||= {}).then do |last|
+      now.each do |code, up|
+        name = code == 'login' ? 'Login service' : GameStatus::GAMES[code][0]
+        if last.key?(code) ? last[code] != up : !up
+          msg = up ? "#{name} is up again." : "#{name} isn't answering: the game may be down or restarting."
+          append_log(msg)
+          log("GAME STATUS #{msg}")
+        end
+      end
+    end
+    @game_last = now
+    green = '#2e9e44'
+    red = '#d03030'
+    short = { 'GS3' => 'Prime', 'GSX' => 'Platinum', 'GSF' => 'Shattered', 'GST' => 'Test',
+              'DR' => 'DR', 'DRX' => 'DR Plat', 'DRF' => 'DR Fallen', 'DRT' => 'DR Test' }
+    dot = ->(up, text) { %(<span foreground="#{up ? green : red}">●</span> #{text}) } # (fixed names: nothing to escape)
+    parts = r[:games].map { |c, up| dot.call(up, short[c] || c) }
+    parts << dot.call(r[:login], 'Login')
+    @game_status_label.markup = parts.join('   ')
+    @game_status_label.tooltip_text = "#{GameStatus.summary(r)}\nChecked at #{r[:at].strftime('%-I:%M %p')}. " \
+                                      'Click to check again. (Up means the server answers; a game can answer ' \
+                                      'while it is still starting after a restart.)'
+    GLib::Timeout.add_seconds(GAME_RECHECK) { safely { check_game_status }; false } unless now.values.all?
   end
 
   def build_characters_page

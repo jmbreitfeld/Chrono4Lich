@@ -129,6 +129,19 @@ last = Rewards.load['last']['FREEONE'] || {}
 check('a free-to-play account still gets its daily login rewards', last['free'] && last['logins'] == [['Peggyanne', '500 fame', true]])
 check('its result says both', Rewards.summary(last).end_with?('free-to-play, no SimuCoin bonus; daily: 1/1 characters ok'))
 
+# ---------- is the game up? ----------
+require File.join(ROOT, 'chrono_eaccess')
+require 'socket'
+server = TCPServer.new('127.0.0.1', 0)
+open_port = server.addr[1]
+TCPServer.new('127.0.0.1', 0).tap { |t| @closed_port = t.addr[1] }.close
+check('a game port that answers is up', GameStatus.reachable?('127.0.0.1', open_port))
+check('a game port that doesn\'t answer is down', !GameStatus.reachable?('127.0.0.1', @closed_port))
+server.close
+r = { login: true, games: { 'GS3' => true, 'DR' => false }, internet: true }
+check('the status summary names each game', GameStatus.summary(r) == 'GemStone Prime: up · DragonRealms Prime: DOWN · Login service: up')
+check('no internet is said plainly', GameStatus.summary(r.merge(internet: false)).start_with?('No internet'))
+
 FileUtils.rm_rf(STATE_DIR)
 puts "#{$count - $failures}/#{$count} checks passed"
 exit($failures.zero? ? 0 : 1)

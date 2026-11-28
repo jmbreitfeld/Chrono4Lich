@@ -75,6 +75,14 @@ USING IT
     The Frontend column shows what each character logs in with; click it to pick another
     from the dropdown (the same change as on the Logins tab). Changing it for a character
     that's online takes effect the next time it logs in.
+  Is the game up? Bottom right of the window: a green or red dot for each game you have
+    characters in (Prime, Shattered, DR, ...) and for the login service. Every 5 minutes
+    Chrono checks that each one answers (no password is sent, nothing logs in), and every
+    minute while something is down; click the dots to check now. Changes go in the log
+    ("GemStone Prime isn't answering..." / "...is up again"). Red is reliable; green means
+    the server answers, though right after a restart the game may still be starting. If
+    this computer can't reach the internet at all, it says "No internet" instead.
+    Command line: chrono game-status
   Schedules tab: New... makes a schedule (characters, days, login time, optional
     logout time, optional start scripts). Use "Test login now" to try one out.
   Rewards tab: claim your monthly subscription SimuCoins (and, if you want, each
