@@ -853,6 +853,7 @@ def cmd_login(specs, default_realm, scripts, timeout, gap, skip_online: false)
   check_account_conflicts(entries, selected)
   SavedLogins.fix_moved_warlock!(selected)
   SavedLogins.strip_warlock_sizes!(load_entries)
+  Rewards.write_reminders(Rewards.load) # (in case the saved logins changed since)
   ensure_state_dir
 
   # All characters log in at the same time, like ticking several in Lich's login window:
@@ -1129,8 +1130,8 @@ def cmd_rewards
          "Results: #{ChronoGitHub.actions_url(gh['repo'])}"
   end
   if (ex = Rewards.exact_state(data))
-    puts "Exact timing: cron-job.org starts the GitHub run at #{ex['time']} (#{ex['tz']}); GitHub's own schedule is a backup " \
-         "at #{ChronoGitHub.backup_time(ex['time'])}."
+    puts "Exact timing: cron-job.org starts the GitHub run at #{ex['time']} (#{ex['tz']}), with a backup run at " \
+         "#{ChronoGitHub.backup_time(ex['time'])}. GitHub's own schedule isn't used."
   end
   why = Rewards.github_needs_update(data)
   puts "GitHub needs updating: #{why}. Run: chrono github-setup" if why
@@ -1153,7 +1154,8 @@ def cmd_exact_setup
   if Rewards.exact_state && Rewards.exact_needs_update && !Rewards.exact_token_expiring?
     key = ask_password('cron-job.org API key (cron-job.org > Settings > API): ')
     Rewards.exact_update_time!(key)
-    puts "cron-job.org now starts the run at #{Rewards.load['time']}."
+    t = Rewards.load['time']
+    puts "cron-job.org now starts the run at #{t}, with a backup run at #{ChronoGitHub.backup_time(t)}."
   else
     puts 'Exact timing: cron-job.org (free) starts your GitHub rewards run at the exact time each day.'
     puts
@@ -1167,8 +1169,13 @@ def cmd_exact_setup
     Rewards.exact_setup!(key, token, progress: ->(line) { puts "  #{line}" })
   end
   if Rewards.github_needs_update
-    puts 'Now updating GitHub, so its own schedule becomes the backup:'
+    puts 'Now updating GitHub, so its own schedule is switched off:'
     Rewards.github_sync!(github_sign_in_cli, progress: ->(line) { puts "  #{line}" })
+  end
+  if Rewards.exact_needs_update && !Rewards.exact_token_expiring?
+    key ||= ask_password('cron-job.org API key again, to add the backup run: ')
+    Rewards.exact_update_time!(key)
+    puts "Added the backup run at #{ChronoGitHub.backup_time(Rewards.load['time'])}."
   end
   puts 'Done.'
   true
@@ -1178,7 +1185,7 @@ def cmd_exact_stop
   fail! 'Exact timing isn\'t set up.' unless Rewards.exact_state
   key = ask_password('cron-job.org API key, to delete the job (leave empty to delete it on cron-job.org yourself): ')
   Rewards.exact_stop!(key.empty? ? nil : key)
-  puts key.empty? ? 'Exact timing off. Delete the "Chrono4Lich rewards" job on cron-job.org.' : 'Exact timing off.'
+  puts key.empty? ? 'Exact timing off. Delete the two "Chrono4Lich rewards" jobs on cron-job.org.' : 'Exact timing off.'
   puts 'Also delete the "Chrono4Lich exact timing" token on GitHub (Settings > Developer settings > Personal access tokens).'
   if Rewards.github_needs_update
     puts 'Now updating GitHub, so its own schedule runs at the claim time again:'

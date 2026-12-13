@@ -3,17 +3,20 @@
 
   Started automatically by Chrono when it logs a character in.
   Reports this session's status to Chrono and handles logout requests.
+  If GitHub claims daily login rewards for this character's account, it warns you
+  in the game window before that run logs the account in (which can disconnect you).
 
   You normally never run this by hand. If Chrono says the helper isn't
   responding (for example after a ;kill), restart it with ;chrono_helper
 
       game: any
       tags: login, logout, scheduler
-   version: 0.2.0
+   version: 0.3.0
 =end
 
 require 'json'
 require 'fileutils'
+require 'time'
 
 no_kill_all
 no_pause_all
@@ -98,8 +101,66 @@ File.delete(cmd_file) if File.exist?(cmd_file)
 write_status.call('state' => 'online')
 echo "Chrono helper active for #{char_name} (Lich PID #{Process.pid})."
 
+# ---------- reminders before GitHub logs this account in ----------
+# Chrono writes reminders.json (see chrono_rewards.rb) for characters whose account GitHub logs in
+# for daily login rewards. With exact timing the run starts on time, so the warning comes 5 and
+# 1 minutes before; GitHub's own schedule can be hours late, so then it's one note at login.
+reminders_file = File.join(state_dir, 'reminders.json')
+reminder = nil
+reminders_read = Time.at(0)
+warned = {}
+noted = false
+clock = ->(hhmm) { Time.strptime(hhmm, '%H:%M').strftime('%-I:%M %p') rescue hhmm }
+read_reminder = proc do
+  reminders_read = Time.now
+  reminder = begin
+    File.exist?(reminders_file) ? JSON.parse(File.read(reminders_file))[file_base] : nil
+  rescue StandardError
+    nil
+  end
+end
+check_reminder = proc do
+  read_reminder.call if Time.now - reminders_read >= 60
+  next unless reminder.is_a?(Hash) && reminder['time'].to_s.match?(/\A\d\d:\d\d\z/)
+
+  acct = reminder['account']
+  at = clock.call(reminder['time'])
+  if !reminder['exact']
+    unless noted
+      noted = true
+      respond "[Chrono] Note: GitHub claims daily login rewards for account #{acct} by logging in, sometime " \
+              "after #{at} (GitHub's own schedule can run hours late). If #{char_name} is suddenly " \
+              'disconnected, that is why: just log back in.'
+    end
+    next
+  end
+  now = Time.now
+  h, m = reminder['time'].split(':').map(&:to_i)
+  run = Time.new(now.year, now.month, now.day, h, m, 0)
+  run += 86_400 if run < now - 120 # (today's has passed: the next is tomorrow)
+  [[5, 300], [1, 60]].each do |mins, secs|
+    key = "#{run.strftime('%F %H:%M')}-#{mins}"
+    next if warned[key] || now < run - secs || now > run - secs + 90
+
+    warned[key] = true
+    backup = reminder['backup'] ? " (If that run fails, it tries again at #{clock.call(reminder['backup'])}.)" : ''
+    if mins == 5
+      respond "[Chrono] In 5 minutes (#{at}), GitHub logs account #{acct} in to claim daily login rewards. " \
+              "That can disconnect #{char_name} for a moment: just log back in afterward.#{backup}"
+    else
+      respond "[Chrono] In 1 minute, GitHub logs account #{acct} in for daily rewards. #{char_name} may be disconnected briefly."
+    end
+  end
+end
+
 last_beat = Time.now
 loop do
+  begin
+    check_reminder.call
+  rescue StandardError => e
+    echo "Chrono: reminder check failed: #{e.class}: #{e.message}" unless warned[:failed]
+    warned[:failed] = true
+  end
   if File.exist?(cmd_file)
     cmd = File.read(cmd_file).strip.downcase
     File.delete(cmd_file)

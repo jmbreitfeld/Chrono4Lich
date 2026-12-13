@@ -1020,8 +1020,8 @@ class ChronoWindow
       if ex && ex_why
         "NEEDS UPDATING: #{ex_why}. Click \"Exact timing\"."
       elsif ex
-        "On: cron-job.org starts the run at #{ex['time']}#{ex['tz'] == 'UTC' ? ' (UTC-based; shifts with daylight saving)' : ''}; " \
-          "GitHub's own schedule is a backup at #{ChronoGitHub.backup_time(ex['time'])}."
+        "On: cron-job.org starts the run at #{ex['time']}#{ex['tz'] == 'UTC' ? ' (UTC-based; shifts with daylight saving)' : ''}, " \
+          "with a backup run at #{ChronoGitHub.backup_time(ex['time'])} if that one fails. GitHub's own schedule isn't used."
       elsif active
         "Off. GitHub's own timer can start runs hours late. Exact timing uses a free cron-job.org account to start it on time."
       else
@@ -1204,28 +1204,34 @@ class ChronoWindow
                   'Afterwards, delete the old "Chrono4Lich exact timing" token on GitHub.')
       exact_setup_dialog(gh, after_github)
     elsif ex && Rewards.exact_needs_update(data)
+      why = Rewards.exact_needs_update(data)
       key = secret_dialog('Update exact timing',
-                          "The claim time changed to #{data['time']}. Paste your cron-job.org API key so Chrono can " \
-                          'move its job (cron-job.org > Settings > API).', 'cron-job.org API key:', link: key_link)
+                          "Exact timing needs updating: #{why}. Paste your cron-job.org API key so Chrono can " \
+                          'update its jobs (cron-job.org > Settings > API).', 'cron-job.org API key:', link: key_link)
       return unless key
       in_background('Updating cron-job.org...',
-                    done: ->(_) { append_log("Exact timing: cron-job.org now starts the run at #{Rewards.load['time']}."); after_github.call },
+                    done: lambda { |_|
+                      t = Rewards.load['time']
+                      append_log("Exact timing: cron-job.org starts the run at #{t}, with a backup run at #{ChronoGitHub.backup_time(t)}.")
+                      after_github.call
+                    },
                     failed: ->(msg) { error_dialog("Exact timing wasn't updated:\n\n#{msg}") }) do
         Rewards.exact_update_time!(key)
       end
     elsif ex
-      return unless confirm_dialog("Exact timing is on: cron-job.org starts the GitHub run at #{ex['time']}.\n\n" \
+      return unless confirm_dialog("Exact timing is on: cron-job.org starts the GitHub run at #{ex['time']}, with a backup " \
+                                   "run at #{ChronoGitHub.backup_time(ex['time'])}.\n\n" \
                                    'Turn it off? GitHub\'s own schedule then runs at the claim time again (you\'ll sign in ' \
                                    'to GitHub to update it).')
       key = secret_dialog('Turn off exact timing',
-                          'Paste your cron-job.org API key so Chrono can delete its job. Or leave it empty and delete ' \
-                          "the \"#{ChronoCronJob::TITLE}\" job on cron-job.org yourself.",
+                          'Paste your cron-job.org API key so Chrono can delete its jobs. Or leave it empty and delete ' \
+                          "the \"#{ChronoCronJob::TITLE}\" jobs on cron-job.org yourself.",
                           'cron-job.org API key:', link: key_link, allow_empty: true)
       return if key.nil?
       in_background('Turning off exact timing...',
                     done: lambda { |_|
                       append_log('Exact timing turned off.')
-                      info_dialog("Exact timing is off.#{key.empty? ? "\n\nDelete the \"#{ChronoCronJob::TITLE}\" job on cron-job.org." : ''}\n\n" \
+                      info_dialog("Exact timing is off.#{key.empty? ? "\n\nDelete the two \"#{ChronoCronJob::TITLE}\" jobs on cron-job.org." : ''}\n\n" \
                                   'Also delete the "Chrono4Lich exact timing" token on GitHub: your picture (top right) > Settings > ' \
                                   'Developer settings > Personal access tokens > Fine-grained tokens.')
                       after_github.call
@@ -1247,8 +1253,9 @@ class ChronoWindow
     d.content_area.pack_start(box, expand: true, fill: true)
     box.pack_start(wrapped_label(
       'GitHub\'s own timer often starts runs late, sometimes by hours. With exact timing, a free cron-job.org ' \
-      "account starts the run at #{Rewards.load['time']} every day, and GitHub's own schedule stays on as a backup " \
-      "#{ChronoGitHub::BACKUP_DELAY / 3600} hours later (it only claims if that day's run didn't succeed). " \
+      "account starts the run at #{Rewards.load['time']} every day, and a backup run " \
+      "#{ChronoGitHub::BACKUP_GAP / 3600} hours later that only claims if the first one didn't succeed. GitHub's own " \
+      'schedule is then not used, so nothing runs at a time you didn\'t pick. ' \
       'Chrono doesn\'t keep the token or the key.'
     ), expand: false, fill: false)
 
@@ -1284,7 +1291,7 @@ class ChronoWindow
     key.placeholder_text = 'Paste the cron-job.org API key here'
     box.pack_start(key, expand: false, fill: false)
     box.pack_start(wrapped_label(
-      'After this, Chrono asks you to sign in to GitHub once more, to make GitHub\'s own schedule the backup.'
+      'After this, Chrono asks you to sign in to GitHub once more, to switch GitHub\'s own schedule off.'
     ), expand: false, fill: false)
     d.show_all
 
@@ -1442,6 +1449,9 @@ class ChronoWindow
             after.text = "Chrono doesn't keep the GitHub sign-in. To withdraw its access to your GitHub " \
                          "account, use #{ChronoGitHub::REVOKE_URL}"
             append_log(purpose == :sync ? "GitHub set up: #{lines.last}" : 'GitHub claiming turned off.')
+            if purpose == :sync && (why = Rewards.exact_needs_update)
+              append_log("One more step: exact timing needs updating (#{why}). Click \"Exact timing\" on the Rewards tab.")
+            end
           else
             intro.text = "That didn't work:\n#{val}"
             append_log("!!! GitHub: #{val}")

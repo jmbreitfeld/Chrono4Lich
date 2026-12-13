@@ -11,9 +11,10 @@
 #     GitHub from pausing the schedule after 60 days without activity,
 #   - a first run is started so the user can see it work.
 #
-# Exact timing (optional, see chrono_cronjob.rb): GitHub's own timer often starts runs late or skips
-# them. With exact timing, cron-job.org starts the run at the chosen time, and GitHub's own
-# schedule becomes a backup a few hours later that only claims if the day's run didn't succeed.
+# Exact timing (optional, see chrono_cronjob.rb): GitHub's own timer often starts runs late (by up
+# to most of a day) or skips them. With exact timing, GitHub's own schedule isn't used at all:
+# cron-job.org starts the run at the chosen time, and starts a backup run BACKUP_GAP later that
+# only claims if the day's run didn't succeed. Nothing starts at a time the player didn't pick.
 
 require 'json'
 require 'net/http'
@@ -128,7 +129,11 @@ module ChronoGitHub
 
   # ---------- the workflow ----------
 
-  BACKUP_DELAY = 3 * 3600 + 7 * 60 # backup run: 3h07m after the chosen time (off the busy top of the hour)
+  # Exact timing's backup run (started by cron-job.org too): this long after the claim time.
+  BACKUP_GAP = 2 * 3600
+  # Bumped when the workflow changes in a way existing setups should get (Chrono then says GitHub
+  # needs updating). 2: with exact timing, no GitHub schedule; cron-job.org starts a backup run.
+  WORKFLOW_VERSION = 2
   CHECK_REF = 'chrono4lich-token-check' # a branch that doesn't exist; see check_run_token
   # The exact-timing token expires after a year (GitHub's page is filled in that way); Chrono warns
   # a month before, so it can be replaced in time.
@@ -138,7 +143,7 @@ module ChronoGitHub
   # local "HH:MM" -> the backup run's local "HH:MM"
   def backup_time(local_time)
     h, m = local_time.split(':').map(&:to_i)
-    t = (h * 3600 + m * 60 + BACKUP_DELAY) % 86_400
+    t = (h * 3600 + m * 60 + BACKUP_GAP) % 86_400
     format('%02d:%02d', t / 3600, t % 3600 / 60)
   end
 
@@ -151,7 +156,7 @@ module ChronoGitHub
   end
 
   # accounts: [{n:, name:, daily:}] - n is the secret number (ACCOUNTn/PASSWORDn)
-  # exact: cron-job.org starts the daily run; GitHub's schedule is only the backup.
+  # exact: cron-job.org starts the daily run and its backup; GitHub's own schedule isn't used.
   def workflow_yaml(accounts, local_time, exact: false)
     # one entry per account and game: simu-rewards claims one game per run (GS3 GemStone, DR DragonRealms)
     matrix = accounts.flat_map do |a|
@@ -171,10 +176,14 @@ module ChronoGitHub
       name: rewards
 
       on:
-        workflow_dispatch:
-        schedule:
       #{schedule_comment(local_time, exact)}
-          - cron: "#{exact ? utc_cron(backup_time(local_time)) : utc_cron(local_time)}"
+        workflow_dispatch:
+          inputs:
+            backup:
+              description: 'Backup run: claim only if no run has succeeded in the last few hours'
+              type: boolean
+              default: false
+      #{exact ? '' : schedule_trigger(local_time)}
 
       permissions:
         contents: read
@@ -232,34 +241,45 @@ module ChronoGitHub
                 game: ${{ matrix.game }}
                 bypass_login: ${{ matrix.bypass_login }}
 
-        keepalive:
-          # GitHub pauses scheduled workflows after 60 days without activity in the repository.
-          # Re-enabling the workflow on each scheduled run keeps it going.
-          if: github.event_name == 'schedule'
-          runs-on: ubuntu-latest
-          permissions:
-            actions: write
-          steps:
-            - run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/#{WORKFLOW}/enable"
-              env:
-                GH_TOKEN: ${{ github.token }}
+      #{exact ? '' : keepalive_job}
     YAML
   end
 
   def schedule_comment(local_time, exact)
     lines =
       if exact
-        ["Backup only: cron-job.org starts the daily run at #{local_time} (set up by Chrono).",
-         "This runs at #{backup_time(local_time)} and claims only if no run has succeeded in the last",
-         '12 hours. GitHub runs on UTC, so it shifts by an hour with daylight saving time.']
+        ["Exact timing: cron-job.org starts this every day at #{local_time} (set up by Chrono), and a",
+         "backup run at #{backup_time(local_time)} that claims only if the #{local_time} run didn't succeed.",
+         'GitHub\'s own schedule isn\'t used: it often starts runs hours late.']
       else
-        ["#{local_time} on the computer that set this up. GitHub runs on UTC, so this shifts by an",
-         'hour when daylight saving time starts or ends. GitHub may also start it late.']
+        ["Daily at #{local_time} on the computer that set this up. GitHub runs on UTC, so this shifts by",
+         'an hour when daylight saving time starts or ends. GitHub may also start it late.']
       end
-    lines.map { |l| "    # #{l}" }.join("\n")
+    lines.map { |l| "  # #{l}" }.join("\n")
   end
 
-  # Backup runs check first whether the day's run already succeeded.
+  def schedule_trigger(local_time)
+    %(  schedule:\n    - cron: "#{utc_cron(local_time)}"\n)
+  end
+
+  # GitHub pauses scheduled workflows after 60 days without activity in the repository.
+  # Re-enabling the workflow on each scheduled run keeps it going. (Only with GitHub's schedule.)
+  def keepalive_job
+    <<~JOB.gsub(/^/, '  ').rstrip
+      keepalive:
+        if: github.event_name == 'schedule'
+        runs-on: ubuntu-latest
+        permissions:
+          actions: write
+        steps:
+          - run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/#{WORKFLOW}/enable"
+            env:
+              GH_TOKEN: ${{ github.token }}
+    JOB
+  end
+
+  # A backup run (cron-job.org's second job, BACKUP_GAP after the claim time) checks first whether
+  # the day's run already succeeded, and if so does nothing. It looks back BACKUP_GAP plus an hour.
   def check_job
     <<~JOB.gsub(/^/, '  ').rstrip
       check:
@@ -274,8 +294,8 @@ module ChronoGitHub
               GH_TOKEN: ${{ github.token }}
             run: |
               skip=false
-              if [ "${{ github.event_name }}" = "schedule" ]; then
-                since=$(date -u -d '-12 hours' +%Y-%m-%dT%H:%M:%SZ)
+              if [ "${{ inputs.backup }}" = "true" ]; then
+                since=$(date -u -d '-#{BACKUP_GAP / 3600 + 1} hours' +%Y-%m-%dT%H:%M:%SZ)
                 n=$(gh run list -R "${{ github.repository }}" --workflow #{WORKFLOW} --status success \\
                       --created ">=$since" --json databaseId --jq length || echo 0)
                 if [ "${n:-0}" -gt 0 ]; then
@@ -345,8 +365,8 @@ module ChronoGitHub
     put_file(token, repo, ".github/workflows/#{WORKFLOW}", workflow_yaml(numbered, local_time, exact: exact),
              'Chrono4Lich: update the rewards schedule')
     if exact
-      progress.call("Wrote the daily run (started by cron-job.org at #{local_time}), with GitHub's own " \
-                    "schedule as a backup at #{backup_time(local_time)}.")
+      progress.call("Wrote the daily run: cron-job.org starts it at #{local_time}, with a backup at " \
+                    "#{backup_time(local_time)}. GitHub's own schedule isn't used.")
     else
       progress.call("Wrote the daily schedule (#{local_time} here, #{utc_cron(local_time)} UTC on GitHub).")
     end
@@ -359,7 +379,7 @@ module ChronoGitHub
     end
     log "GITHUB set up #{repo} for #{numbered.map { |a| a[:name] }.join(', ')} at #{local_time}"
     { repo: repo, login: owner, accounts: numbered.map { |a| a[:name] }, cron: utc_cron(local_time), time: local_time,
-      branch: repo_data['default_branch'] || 'main', exact: exact }
+      branch: repo_data['default_branch'] || 'main', exact: exact, workflow: WORKFLOW_VERSION }
   end
 
   def run_now!(token, repo, branch)

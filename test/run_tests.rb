@@ -129,6 +129,18 @@ last = Rewards.load['last']['FREEONE'] || {}
 check('a free-to-play account still gets its daily login rewards', last['free'] && last['logins'] == [['Peggyanne', '500 fame', true]])
 check('its result says both', Rewards.summary(last).end_with?('free-to-play, no SimuCoin bonus; daily: 1/1 characters ok'))
 
+# ---------- the GitHub workflow ----------
+ChronoGitHub.send(:remove_const, :USER_AGENT) # (the stub above)
+require File.join(ROOT, 'chrono_github')
+acct = [{ n: 1, daily: true, games: ['GS3'] }]
+exact_yaml = ChronoGitHub.workflow_yaml(acct, '00:00', exact: true)
+plain_yaml = ChronoGitHub.workflow_yaml(acct, '00:00', exact: false)
+check('exact timing: no GitHub schedule in the workflow', !exact_yaml.include?('schedule:') && !exact_yaml.include?('keepalive'))
+check('exact timing: backup runs check before claiming', exact_yaml.include?('inputs.backup') && exact_yaml.include?('needs: check'))
+check('without exact timing: GitHub schedule kept', plain_yaml.include?('schedule:') && plain_yaml.include?('keepalive'))
+check('both accept a backup run', [exact_yaml, plain_yaml].all? { |y| y.include?("backup:\n") })
+check('the backup is 2 hours after the claim time', ChronoGitHub.backup_time('23:30') == '01:30')
+
 # ---------- is the game up? ----------
 require File.join(ROOT, 'chrono_eaccess')
 require 'socket'

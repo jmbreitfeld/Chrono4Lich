@@ -245,14 +245,23 @@ CLAIMING ON GITHUB (works while the computer is off)
   - After the first setup, updating GitHub doesn't start a run; the next one is at the
     scheduled time.
   - GitHub can't tell whether you're playing, so daily login rewards on GitHub always
-    run (simu-rewards logs each Prime character in briefly). Leave daily logins off for
-    an account you might be playing at that time.
+    run (simu-rewards logs each Prime character in briefly), which can disconnect a
+    character you're playing on that account. So Chrono warns you in the game window:
+    with exact timing, 5 minutes and again 1 minute before the claim time; without it
+    (GitHub's own schedule can run hours late), once when you log in. The warning comes
+    from chrono_helper, so a character already logged in when you update Chrono starts
+    getting it after its next login. Leave daily logins off for an account you'd rather
+    never have disconnected.
 
 EXACT TIMING FOR GITHUB (optional, free)
   - "Exact timing..." on the Rewards tab makes a free cron-job.org account start the GitHub
-    run at your chosen time each day (GitHub starts those within a minute). GitHub's own
-    schedule stays on as a backup about 3 hours later, and only claims if that day's run
-    didn't succeed.
+    run at your chosen time each day (GitHub starts those within a minute), plus a backup
+    run 2 hours later that only claims if that day's run didn't succeed. GitHub's own
+    schedule is then switched off: it often starts runs hours late, which could log your
+    characters in in the middle of your evening.
+  - Set up before Chrono 1.12.2? The Rewards tab says GitHub NEEDS UPDATING: sign in to
+    GitHub once (this switches its schedule off), then click "Exact timing..." and paste
+    your cron-job.org API key to add the backup run.
   - You need: a free cron-job.org account and a GitHub token. Chrono opens GitHub's token
     page with everything filled in except one setting GitHub can't fill in: under
     "Repository access" choose "Only select repositories" and pick only

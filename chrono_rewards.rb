@@ -56,6 +56,52 @@ module Rewards
     tmp = "#{FILE}.tmp"
     File.write(tmp, JSON.pretty_generate(data))
     File.rename(tmp, FILE)
+    write_reminders(data)
+  end
+
+  # ---------- reminders in the game window (chrono_helper reads these) ----------
+  # A GitHub run with daily login rewards logs the account's characters in, which disconnects a
+  # character being played on that account. chrono_helper warns the player in the game window:
+  # with exact timing, 5 minutes and 1 minute before the claim time; without it (GitHub's own
+  # schedule can run hours late), once at login. reminders.json, in each Lich folder's
+  # data/chrono, maps the helper's file name ("Name", or "Name.dr" for DragonRealms) to:
+  #   { "account", "time" (HH:MM, this computer's time), "exact" (true/false), "backup" (HH:MM or null) }
+  REMINDERS = 'reminders.json'
+
+  def reminders(data)
+    gh = github_state(data)
+    return {} unless gh && !gh['stopped']
+
+    synced = Array(gh['accounts']).map(&:upcase)
+    ex = exact_state(data)
+    warned = accounts(data).select { |a| a[:where] == 'github' && a[:daily] && synced.include?(a[:name]) }.map { |a| a[:name] }
+    return {} if warned.empty?
+
+    info = { 'time' => data['time'], 'exact' => !ex.nil?,
+             'backup' => (ChronoGitHub.backup_time(data['time']) if ex && defined?(ChronoGitHub)) }
+    # helper file path (without its extension) => the reminder
+    (load_entries rescue []).each_with_object({}) do |e, map|
+      acct = e[:user_id].to_s.upcase
+      next unless warned.include?(acct)
+
+      map[helper_file(who_of(e), 'x').delete_suffix('.x')] = info.merge('account' => acct)
+    end
+  end
+
+  # One reminders.json in each of Chrono's folders (GemStone's, and DragonRealms' if it's another
+  # Lich), with that folder's characters; an empty one when there's nothing to warn about.
+  def write_reminders(data)
+    all = reminders(data)
+    [STATE_DIR, (DR_STATE_DIR if defined?(DR_STATE_DIR))].compact.uniq.each do |dir|
+      next unless File.directory?(dir)
+
+      mine = all.select { |base, _| File.dirname(base) == dir }.transform_keys { |base| File.basename(base) }
+      path = File.join(dir, REMINDERS)
+      File.write("#{path}.tmp", JSON.pretty_generate(mine))
+      File.rename("#{path}.tmp", path)
+    end
+  rescue StandardError => e
+    log "Couldn't update the in-game reminders: #{e.class}: #{e.message}"
   end
 
   # Rewards are GemStone ones, so DragonRealms logins are left out.
@@ -141,7 +187,7 @@ module Rewards
   end
 
   # What GitHub was last set up with, to tell when it needs updating.
-  # (Exact timing changes the workflow too: GitHub's schedule becomes the backup.)
+  # (Exact timing changes the workflow too: GitHub's own schedule is then not used.)
   def github_signature(data = load)
     sig = [github_accounts(data).map { |a| [a[:name], a[:daily], a[:games]] }, data['time']]
     sig << 'exact' if exact_state(data)
@@ -161,6 +207,10 @@ module Rewards
     if defined?(ChronoGitHub::ACTION) && gh['action'] != ChronoGitHub::ACTION
       return 'this version of Chrono uses a newer, pinned version of the rewards action'
     end
+    if gh['workflow'].to_i < ChronoGitHub::WORKFLOW_VERSION
+      return exact_state(data) ? 'GitHub\'s own (often hours-late) schedule is no longer used with exact timing' :
+                                 'this version of Chrono updates the daily run'
+    end
     nil
   end
 
@@ -169,13 +219,14 @@ module Rewards
     data['github'] = { 'repo' => result[:repo], 'login' => result[:login], 'accounts' => result[:accounts],
                        'time' => result[:time], 'cron' => result[:cron], 'branch' => result[:branch], 'at' => Time.now.to_i,
                        'signature' => github_signature(data), 'stale' => false,
-                       'action' => (ChronoGitHub::ACTION if defined?(ChronoGitHub::ACTION)) }
+                       'action' => (ChronoGitHub::ACTION if defined?(ChronoGitHub::ACTION)),
+                       'workflow' => result[:workflow] }
     save(data)
   end
 
   # ---------- exact timing (cron-job.org starts the GitHub run) ----------
 
-  # nil when off; otherwise {'job_id', 'time', 'tz', 'repo', 'at'}
+  # nil when off; otherwise {'job_id', 'backup_job_id', 'time', 'tz', 'repo', 'at', 'token_expires'}
   def exact_state(data = load) = data['exact']
 
   # Why the cron-job.org job needs updating, or nil: the claim time changed, or the GitHub token it
@@ -189,6 +240,12 @@ module Rewards
              'set exact timing up again with a new token'
     end
     return 'the claim time changed' if ex['time'] != data['time']
+    # Setups from before the backup job. (Added once GitHub's workflow takes backup runs: GitHub
+    # refuses a run started with a setting its workflow doesn't have.)
+    gh = github_state(data)
+    if !ex['backup_job_id'] && gh && gh['workflow'].to_i >= ChronoGitHub::WORKFLOW_VERSION
+      return "it now adds a backup run at #{ChronoGitHub.backup_time(data['time'])}, in case the #{data['time']} run fails"
+    end
     nil
   end
 
@@ -220,11 +277,12 @@ module Rewards
     progress.call("The token can start runs in #{gh['repo']} (no run was started).")
     tz, at = exact_zone(data['time'])
     progress.call('Setting up the daily job on cron-job.org...')
-    id = ChronoCronJob.setup!(key, gh['repo'], gh['branch'] || 'main', token, at, tz)
-    progress.call("cron-job.org will start the run every day at #{at} (#{tz}).")
+    id, backup_id = ChronoCronJob.setup!(key, gh['repo'], gh['branch'] || 'main', token, at, tz)
+    progress.call("cron-job.org will start the run every day at #{at} (#{tz}), and a backup run at " \
+                  "#{ChronoGitHub.backup_time(at)} that only claims if the first one didn't succeed.")
     data = load
-    data['exact'] = { 'job_id' => id, 'time' => data['time'], 'tz' => tz, 'repo' => gh['repo'], 'at' => Time.now.to_i,
-                      'token_expires' => expires&.to_i }
+    data['exact'] = { 'job_id' => id, 'backup_job_id' => backup_id, 'time' => data['time'], 'tz' => tz,
+                      'repo' => gh['repo'], 'at' => Time.now.to_i, 'token_expires' => expires&.to_i }
     progress.call("The token expires #{expires.strftime('%b %-d, %Y')}; Chrono will remind you a month before.") if expires
     save(data)
     log "EXACT set up cron-job.org job #{id} for #{gh['repo']} at #{at} #{tz}"
@@ -233,13 +291,22 @@ module Rewards
     fail! e.message
   end
 
-  # After the claim time changed: moves the cron-job.org job to the new time.
+  # Brings the cron-job.org jobs up to date: moves them to the claim time, and adds the backup
+  # job to a setup from before there was one.
   def exact_update_time!(key)
     data = load
     ex = exact_state(data) or fail!('Exact timing isn\'t set up.')
+    gh = github_state(data) || {}
     tz, at = exact_zone(data['time'])
     ChronoCronJob.set_time!(key, ex['job_id'], at, tz)
-    data['exact'] = ex.merge('time' => data['time'], 'tz' => tz, 'at' => Time.now.to_i)
+    backup_id = ex['backup_job_id']
+    if backup_id
+      ChronoCronJob.set_time!(key, backup_id, ChronoGitHub.backup_time(at), tz)
+    elsif gh['workflow'].to_i >= ChronoGitHub::WORKFLOW_VERSION
+      backup_id = ChronoCronJob.add_backup!(key, ex['job_id'], gh['repo'] || ex['repo'], gh['branch'] || 'main', at, tz)
+      log "EXACT added cron-job.org backup job #{backup_id} at #{ChronoGitHub.backup_time(at)} #{tz}"
+    end
+    data['exact'] = ex.merge('time' => data['time'], 'tz' => tz, 'at' => Time.now.to_i, 'backup_job_id' => backup_id)
     save(data)
     log "EXACT moved cron-job.org job #{ex['job_id']} to #{at} #{tz}"
   rescue ChronoCronJob::Error => e
@@ -250,10 +317,13 @@ module Rewards
   def exact_stop!(key)
     data = load
     ex = exact_state(data)
-    ChronoCronJob.delete!(key, ex['job_id']) if ex && key
+    if ex && key
+      ChronoCronJob.delete!(key, ex['job_id'])
+      ChronoCronJob.delete!(key, ex['backup_job_id']) if ex['backup_job_id']
+    end
     data.delete('exact')
     save(data)
-    log "EXACT turned off#{key ? ' (cron-job.org job deleted)' : ' (job left on cron-job.org)'}"
+    log "EXACT turned off#{key ? ' (cron-job.org jobs deleted)' : ' (jobs left on cron-job.org)'}"
   rescue ChronoCronJob::Error => e
     fail! e.message
   end

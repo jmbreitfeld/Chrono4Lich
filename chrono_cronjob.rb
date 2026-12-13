@@ -3,6 +3,8 @@
 # GitHub's own timer often starts scheduled runs late (sometimes hours) or skips them. So Chrono
 # can set up a free cron-job.org job that, at the chosen time each day, asks GitHub to start the
 # rewards run - the same thing as clicking "Run workflow". GitHub starts those within a minute.
+# A second job, ChronoGitHub::BACKUP_GAP later, starts a backup run that claims only if the first
+# didn't succeed (the workflow checks). GitHub's own schedule is then not used at all.
 #
 # The job holds a GitHub fine-grained token the user creates, limited to the chrono4lich-rewards
 # repository and to starting runs (Actions: read and write). It can't read the stored logins.
@@ -19,6 +21,7 @@ module ChronoCronJob
   WEB   = 'https://console.cron-job.org'
   KEY_PAGE = "#{WEB}/settings"
   TITLE = 'Chrono4Lich rewards'
+  BACKUP_TITLE = 'Chrono4Lich rewards (backup)'
   USER_AGENT = 'Chrono4Lich'
 
   class Error < StandardError; end
@@ -62,36 +65,58 @@ module ChronoCronJob
   end
 
   # The job: a POST to GitHub's "run workflow" address, with the token, daily at local_time.
-  def job(repo, branch, token, local_time, tz)
-    { title: TITLE, enabled: true, saveResponses: true,
+  # backup: the backup job, which asks for a backup run.
+  def job(repo, branch, token, local_time, tz, backup: false)
+    { title: backup ? BACKUP_TITLE : TITLE, enabled: true, saveResponses: true,
       url: ChronoGitHub.dispatch_url(repo), requestMethod: 1, requestTimeout: 30,
       schedule: schedule(local_time, tz),
       extendedData: {
         headers: { 'Authorization' => "Bearer #{token.strip}", 'Accept' => 'application/vnd.github+json',
                    'X-GitHub-Api-Version' => '2022-11-28', 'Content-Type' => 'application/json',
                    'User-Agent' => USER_AGENT },
-        body: JSON.generate(ref: branch)
+        body: JSON.generate(backup ? { ref: branch, inputs: { backup: 'true' } } : { ref: branch })
       },
       # email the cron-job.org account if GitHub refuses to start the run (e.g. the token was deleted)
       notification: { onFailure: true, onFailureCount: 1, onSuccess: true, onDisable: true } }
   end
 
-  # Chrono's job on this cron-job.org account, if there is one: its id or nil.
-  def find(key)
-    Array(request(:get, '/jobs', key)['jobs']).find { |j| j['title'] == TITLE }&.dig('jobId')
+  # Chrono's job with this title on this cron-job.org account, if there is one: its id or nil.
+  def find(key, title = TITLE)
+    Array(request(:get, '/jobs', key)['jobs']).find { |j| j['title'] == title }&.dig('jobId')
   end
 
-  # Creates the job, or replaces Chrono's existing one (so setting up twice never makes two).
-  # Returns the job id.
-  def setup!(key, repo, branch, token, local_time, tz)
-    payload = { job: job(repo, branch, token, local_time, tz) }
-    if (id = find(key))
+  def put_job(key, payload, title)
+    if (id = find(key, title))
       request(:patch, "/jobs/#{id}", key, payload)
       id
     else
       request(:put, '/jobs', key, payload)['jobId'] or raise Error, "cron-job.org didn't return the new job's number."
     end
   end
+
+  # Creates the daily job and the backup job, or replaces Chrono's existing ones (so setting up
+  # twice never makes two). Returns [job id, backup job id].
+  def setup!(key, repo, branch, token, local_time, tz)
+    id = put_job(key, { job: job(repo, branch, token, local_time, tz) }, TITLE)
+    backup_id = put_job(key, { job: job(repo, branch, token, backup_time(local_time), tz, backup: true) }, BACKUP_TITLE)
+    [id, backup_id]
+  end
+
+  # The backup job, for a setup from before there was one, made from the daily job (cron-job.org
+  # keeps the token in that job; Chrono never saved it). Returns its id.
+  def add_backup!(key, id, repo, branch, local_time, tz)
+    d = request(:get, "/jobs/#{id}", key)['jobDetails'] || {}
+    auth = d.dig('extendedData', 'headers', 'Authorization').to_s
+    raise Error, 'cron-job.org didn\'t return the daily job\'s settings. Set up exact timing again.' unless auth.start_with?('Bearer ')
+
+    put_job(key, { job: job(repo, branch, auth.delete_prefix('Bearer '), backup_time(local_time), tz, backup: true) }, BACKUP_TITLE)
+  rescue Error => e
+    raise unless e.message == 'not found'
+
+    raise Error, "Chrono's job is gone from cron-job.org (deleted there?). Set up exact timing again."
+  end
+
+  def backup_time(local_time) = ChronoGitHub.backup_time(local_time)
 
   def set_time!(key, id, local_time, tz)
     request(:patch, "/jobs/#{id}", key, { job: { schedule: schedule(local_time, tz) } })
