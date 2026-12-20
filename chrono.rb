@@ -246,18 +246,35 @@ end
 def status_path(who) = helper_file(who, 'status.json')
 def cmd_path(who) = helper_file(who, 'cmd')
 
+# A status file that can't be read (Windows can leave one full of zero bytes if the computer
+# crashes, loses power or is forced off while the helper is saving it) means the character is
+# offline: that Lich didn't survive either. It's set aside as .bad so the next login starts clean.
 def read_status(name)
   path = status_path(name)
-  return nil unless File.exist?(path)
   attempts = 0
   begin
-    JSON.parse(File.read(path))
-  rescue Errno::EACCES, Errno::ENOENT, JSON::ParserError
+    text = File.read(path)
+    return discard_status(path, 'is empty or zero-filled') if text.delete("\0").strip.empty?
+    st = JSON.parse(text)
+    st.is_a?(Hash) ? st : discard_status(path, 'is not a status')
+  rescue Errno::ENOENT
+    nil
+  rescue Errno::EACCES, JSON::ParserError => e
     attempts += 1
+    return discard_status(path, "couldn't be read (#{e.class})") if attempts >= 5 && e.is_a?(JSON::ParserError)
     raise if attempts >= 5
     sleep 0.2
     retry
   end
+end
+
+def discard_status(path, why)
+  File.rename(path, "#{path}.bad")
+  log "#{File.basename(path)} #{why}, probably from a crash or power loss while it was being saved. " \
+      'Treating that character as offline (kept as .bad).'
+  nil
+rescue SystemCallError
+  nil
 end
 
 # Asks Windows directly whether a process is running and is Ruby (Lich), when it started, and

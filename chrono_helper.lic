@@ -11,7 +11,7 @@
 
       game: any
       tags: login, logout, scheduler
-   version: 0.3.0
+   version: 0.3.1
 =end
 
 require 'json'
@@ -51,7 +51,17 @@ write_status = proc do |changes|
   tmp = status_file + '.tmp'
   attempts = 0
   begin
-    File.write(tmp, JSON.pretty_generate(current))
+    # fsync: without it, a crash or power loss right after the rename can leave Windows with
+    # a status file full of zero bytes.
+    File.open(tmp, 'w') do |f|
+      f.write(JSON.pretty_generate(current))
+      f.flush
+      begin
+        f.fsync
+      rescue NotImplementedError, SystemCallError
+        nil
+      end
+    end
     File.rename(tmp, status_file)
   rescue Errno::EACCES, Errno::EBUSY
     attempts += 1

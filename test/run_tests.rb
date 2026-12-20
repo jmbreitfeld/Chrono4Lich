@@ -154,6 +154,20 @@ r = { login: true, games: { 'GS3' => true, 'DR' => false }, internet: true }
 check('the status summary names each game', GameStatus.summary(r) == 'GemStone Prime: up · DragonRealms Prime: DOWN · Login service: up')
 check('no internet is said plainly', GameStatus.summary(r.merge(internet: false)).start_with?('No internet'))
 
+# A status file zeroed by a crash or power loss counts as offline, not an error (1.12.3)
+require 'open3'
+Dir.mktmpdir('chrono-lich') do |lich|
+  FileUtils.mkdir_p(File.join(lich, 'data', 'chrono'))
+  File.write(File.join(lich, 'lich.rbw'), '')
+  File.binwrite(File.join(lich, 'data', 'chrono', 'Zeroed.status.json'), "\0" * 150)
+  File.write(File.join(lich, 'data', 'chrono', 'Fine.status.json'), '{"state":"online"}')
+  probe = "require #{File.join(ROOT, 'chrono').inspect}; " \
+          "p [read_status('Zeroed'), online?('Zeroed'), read_status('Fine'), File.exist?(status_path('Zeroed') + '.bad')]"
+  out, = Open3.capture2e({ 'CHRONO_DEV' => '1', 'CHRONO_LICH_DIR' => lich }, RbConfig.ruby, '-e', probe)
+  check('a zero-filled status file reads as offline and is set aside',
+        out.lines.last.to_s.strip == '[nil, nil, {"state"=>"online"}, true]')
+end
+
 FileUtils.rm_rf(STATE_DIR)
 puts "#{$count - $failures}/#{$count} checks passed"
 exit($failures.zero? ? 0 : 1)
