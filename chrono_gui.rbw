@@ -327,7 +327,12 @@ class ChronoWindow
   COL_STATUS  = 4
   COL_SPEC    = 5
   COL_FRONTEND = 6 # the frontend this character logs in with (editable)
-  COL_CODE     = 7 # its game code, to find its saved login
+  COL_CODE     = 7 # its game code, to find its saved login (on a section's row: the section's)
+  COL_PARTIAL  = 8 # a section's row: some, but not all, of its characters are ticked
+  # The Characters tab has a section for each game and realm (its rows have no COL_SPEC), in this order.
+  GROUPS = { 'GS3' => 'GemStone IV: Prime', 'GSX' => 'GemStone IV: Platinum', 'GSF' => 'GemStone IV: Shattered',
+             'GST' => 'GemStone IV: Test', 'DR' => 'DragonRealms: Prime', 'DRX' => 'DragonRealms: Platinum',
+             'DRF' => 'DragonRealms: The Fallen', 'DRT' => 'DragonRealms: Test' }.freeze
 
   STATE_TEXT = {
     'online'        => 'Online',
@@ -665,22 +670,53 @@ class ChronoWindow
     outer.pack_start(filters, expand: false, fill: false)
 
     # character list
-    @store = Gtk::ListStore.new(TrueClass, String, String, String, String, String, String, String)
+    # A section for each game and realm, with its characters under it (see GROUPS).
+    @store = Gtk::TreeStore.new(TrueClass, String, String, String, String, String, String, String, TrueClass)
+    # Sorting by a column sorts the characters within each section; the sections keep their order.
+    [COL_NAME, COL_ACCOUNT, COL_FRONTEND, COL_STATUS].each do |sort_col|
+      @store.set_sort_func(sort_col) do |_m, a, b|
+        if group_row?(a) && group_row?(b)
+          # (GTK reverses this for a descending sort, so undo that: the sections never move)
+          descending = Array(@store.sort_column_id).last == Gtk::SortType::DESCENDING
+          (group_rank(a[COL_CODE]) <=> group_rank(b[COL_CODE])) * (descending ? -1 : 1)
+        else a[sort_col].to_s.downcase <=> b[sort_col].to_s.downcase
+        end
+      end
+    end
     @view = Gtk::TreeView.new(@store)
     toggle = Gtk::CellRendererToggle.new
+    # A section's tick box ticks (or unticks) all of its characters.
     toggle.signal_connect('toggled') do |_, path|
-      iter = @store.get_iter(path)
-      iter[COL_CHECK] = !iter[COL_CHECK]
-      remember_selection
+      safely do
+        iter = @store.get_iter(path)
+        if group_row?(iter)
+          value = !iter[COL_CHECK] || iter[COL_PARTIAL]
+          each_child(iter) { |c| c[COL_CHECK] = value }
+        else
+          iter[COL_CHECK] = !iter[COL_CHECK]
+        end
+        update_group_checks
+        remember_selection
+      end
     end
-    @check_col = Gtk::TreeViewColumn.new('', toggle, active: COL_CHECK)
+    @check_col = Gtk::TreeViewColumn.new('', toggle, active: COL_CHECK, inconsistent: COL_PARTIAL)
     @view.append_column(@check_col)
-    [['Character', COL_NAME], ['Realm', COL_REALM], ['Account', COL_ACCOUNT]].each do |title, col|
-      column = Gtk::TreeViewColumn.new(title, Gtk::CellRendererText.new, text: col)
-      column.resizable = true
-      column.sort_column_id = col
-      @view.append_column(column)
+    name_cell = Gtk::CellRendererText.new
+    name_col = Gtk::TreeViewColumn.new('Character', name_cell, text: COL_NAME)
+    name_col.set_cell_data_func(name_cell) do |_c, r, _m, it|
+      r.weight = group_row?(it) ? Pango::Weight::BOLD : Pango::Weight::NORMAL
     end
+    name_col.resizable = true
+    name_col.sort_column_id = COL_NAME
+    @view.append_column(name_col)
+    @view.expander_column = name_col
+    account_col = Gtk::TreeViewColumn.new('Account', Gtk::CellRendererText.new, text: COL_ACCOUNT)
+    account_col.resizable = true
+    account_col.sort_column_id = COL_ACCOUNT
+    @view.append_column(account_col)
+    # Sections folded away stay that way next time.
+    @view.signal_connect('row-collapsed') { |_v, it, _p| safely { remember_folded(it[COL_CODE], true) } }
+    @view.signal_connect('row-expanded') { |_v, it, _p| safely { remember_folded(it[COL_CODE], false) } }
     @frontend_col = character_frontend_column
     @view.append_column(@frontend_col)
     status_col = Gtk::TreeViewColumn.new('Status', Gtk::CellRendererText.new, text: COL_STATUS)
@@ -719,6 +755,10 @@ class ChronoWindow
       next if column == @check_col || column == @frontend_col # (those are for ticking and picking)
 
       iter = @store.get_iter(path)
+      if iter && group_row?(iter) # a section: open or fold it
+        @view.row_expanded?(path) ? @view.collapse_row(path) : @view.expand_row(path, false)
+        next
+      end
       action = iter && row_action(iter)
       GLib::Idle.add { safely { row_action_clicked(iter[COL_SPEC], iter[COL_NAME], action) }; false } if action
     end
@@ -1931,8 +1971,8 @@ class ChronoWindow
     cell.model = choices
     cell.text_column = 0
     cell.has_entry = false
-    cell.editable = true
     col = Gtk::TreeViewColumn.new('Frontend', cell, text: COL_FRONTEND)
+    col.set_cell_data_func(cell) { |_c, r, _m, it| r.editable = !group_row?(it) } # (not on a section's row)
     col.resizable = true
     col.sort_column_id = COL_FRONTEND
     cell.signal_connect('edited') do |_, path, new_text|
@@ -2469,6 +2509,7 @@ class ChronoWindow
     # first load: the characters ticked last time; later reloads: whatever is ticked now
     checked = @characters_loaded ? selected_specs : Array(GuiPrefs.get('selected', []))
     @characters_loaded = true
+    @reloading_characters = true
     @store.clear
     # No saved logins yet is normal for a new user, not an error: point them at the Logins tab.
     unless SavedLogins.any_saved?
@@ -2481,20 +2522,34 @@ class ChronoWindow
                  .values.map { |same| same.find { |e| e[:frontend] == SavedLogins::WARLOCK } || same.first }
     shown = all.select { |e| shown_by_filters?(e) }
     @filter_count&.text = shown.size == all.size ? "#{all.size} characters" : "#{shown.size} of #{all.size} shown"
-    shown.sort_by { |e| game_order(e) }.each do |e|
-      spec = "#{e[:char_name]}:#{realm_of(e)}"
-      iter = @store.append
-      iter[COL_CHECK]   = checked.include?(spec)
-      iter[COL_NAME]    = e[:char_name].to_s
-      iter[COL_REALM]   = realm_of(e)
-      iter[COL_ACCOUNT] = e[:user_id].to_s
-      iter[COL_STATUS]  = ''
-      iter[COL_SPEC]    = spec
-      iter[COL_FRONTEND] = e[:frontend].to_s
-      iter[COL_CODE]     = e[:game_code].to_s
+    folded = Array(GuiPrefs.get('folded_groups', []))
+    shown.group_by { |e| e[:game_code].to_s.upcase }.sort_by { |code, _| group_rank(code) }.each do |code, list|
+      group = @store.append(nil)
+      group[COL_CHECK] = false
+      group[COL_PARTIAL] = false
+      group[COL_NAME] = "#{GROUPS.fetch(code, code)}  (#{list.size})"
+      [COL_REALM, COL_ACCOUNT, COL_STATUS, COL_SPEC, COL_FRONTEND].each { |c| group[c] = '' }
+      group[COL_CODE] = code
+      list.sort_by { |e| game_order(e) }.each do |e|
+        spec = "#{e[:char_name]}:#{realm_of(e)}"
+        iter = @store.append(group)
+        iter[COL_CHECK]   = checked.include?(spec)
+        iter[COL_NAME]    = e[:char_name].to_s
+        iter[COL_REALM]   = realm_of(e)
+        iter[COL_ACCOUNT] = e[:user_id].to_s
+        iter[COL_STATUS]  = ''
+        iter[COL_SPEC]    = spec
+        iter[COL_FRONTEND] = e[:frontend].to_s
+        iter[COL_CODE]     = e[:game_code].to_s
+        iter[COL_PARTIAL]  = false
+      end
+      @view.expand_row(group.path, false) unless folded.include?(code)
     end
+    update_group_checks
     append_log("Loaded #{all.size} saved characters.") unless @loaded_message_shown
     @loaded_message_shown = true
+  ensure
+    @reloading_characters = false
   end
 
   # The Characters tab's filters. A character they hide isn't ticked: buttons act only on what's shown.
@@ -2520,6 +2575,8 @@ class ChronoWindow
   def refresh_status
     @busy_refreshing = true
     @store.each do |_model, _path, iter|
+      next if group_row?(iter)
+
       text = status_text(iter[COL_SPEC])
       iter[COL_STATUS] = text unless iter[COL_STATUS] == text # (every 3 seconds: redraw only on a change)
     end
@@ -2556,7 +2613,40 @@ class ChronoWindow
 
   def set_all_checks(value)
     @store.each { |_m, _p, iter| iter[COL_CHECK] = value }
+    update_group_checks
     remember_selection
+  end
+
+  # ---------- the Characters tab's sections (one for each game and realm) ----------
+
+  def group_row?(iter) = iter[COL_SPEC].to_s.empty?
+  def group_rank(code) = GROUPS.keys.index(code.to_s.upcase) || GROUPS.size
+
+  def each_child(parent)
+    child = parent.first_child
+    while child
+      yield child
+      child = child.next! ? child : nil
+    end
+  end
+
+  # A section's tick box: ticked when all its characters are, half-ticked when some are.
+  def update_group_checks
+    group = @store.iter_first
+    while group
+      ticks = []
+      each_child(group) { |c| ticks << c[COL_CHECK] }
+      group[COL_CHECK] = !ticks.empty? && ticks.all?
+      group[COL_PARTIAL] = ticks.any? && !ticks.all?
+      group = group.next! ? group : nil
+    end
+  end
+
+  def remember_folded(code, folded)
+    return if code.to_s.empty? || @reloading_characters
+
+    list = Array(GuiPrefs.get('folded_groups', [])) - [code]
+    GuiPrefs.set('folded_groups', folded ? list + [code] : list)
   end
 
   # Ticked characters are kept for next time Chrono opens.
@@ -2566,7 +2656,7 @@ class ChronoWindow
 
   def selected_specs
     specs = []
-    @store.each { |_m, _p, iter| specs << iter[COL_SPEC] if iter[COL_CHECK] }
+    @store.each { |_m, _p, iter| specs << iter[COL_SPEC] if iter[COL_CHECK] && !group_row?(iter) }
     specs
   end
 
@@ -2636,6 +2726,8 @@ class ChronoWindow
 
   # What the row's button does: :login when offline, :logout when online, nil while it's changing.
   def row_action(iter)
+    return nil if group_row?(iter)
+
     status = iter[COL_STATUS].to_s
     return :login if status.empty? || status.start_with?('Offline')
     return :logout if status.start_with?('Online')

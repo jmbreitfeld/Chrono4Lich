@@ -66,7 +66,12 @@ INSTALL ON MAC
   Uninstall: run ~/.local/share/Chrono4Lich/uninstall.sh
 
 USING IT
-  Characters tab: tick characters, then Log in selected / Log out selected /
+  Characters tab: characters are listed in a section for each game and realm
+    (GemStone IV: Prime, Shattered, Test; DragonRealms: Prime, Platinum, The Fallen,
+    Test), since each realm has its own characters. Tick a section's box to tick all of
+    its characters; click its arrow (or double-click it) to fold it away. Chrono
+    remembers which sections are folded.
+    Tick characters, then Log in selected / Log out selected /
     Log out all. Or click the "Log in" button at the end of a row to log in just that
     character (it says "Log out" while the character is online), or double-click the
     character. Ticked characters log in at the same time (each one starts two
